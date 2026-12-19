@@ -9,7 +9,7 @@ dayjs.extend(relativeTime);
 
 const mcpServer = new McpServer({
   name: "BrowserControl",
-  version: "1.5.1",
+  version: "1.5.2",
 });
 
 mcpServer.tool(
@@ -49,21 +49,41 @@ mcpServer.tool(
 
 mcpServer.tool(
   "get-list-of-open-tabs",
-  "Get the list of open tabs in the user's browser",
-  {},
-  async () => {
+  "Get the list of open tabs in the user's browser. Use offset and limit parameters for pagination when there are many tabs.",
+  {
+    offset: z.number().int().min(0).default(0).describe("Starting index for pagination (0-based, must be >= 0)"),
+    limit: z.number().default(100).describe("Maximum number of tabs to return (default: 100, max: 500)"),
+  },
+  async ({ offset, limit }) => {
+    // Validate and cap the limit
+    const effectiveLimit = Math.min(Math.max(1, limit), 500);
+
     const openTabs = await browserApi.getTabList();
+    const totalTabs = openTabs.length;
+
+    // Apply pagination
+    const paginatedTabs = openTabs.slice(offset, offset + effectiveLimit);
+    const hasMore = offset + effectiveLimit < totalTabs;
+
+    // Add pagination info as the first content item
+    const paginationInfo = {
+      type: "text" as const,
+      text: `Showing tabs ${offset + 1}-${offset + paginatedTabs.length} of ${totalTabs} total tabs${hasMore ? ` (use offset=${offset + effectiveLimit} to see more)` : ''}`,
+    };
+
+    const tabContent = paginatedTabs.map((tab) => {
+      let lastAccessed = "unknown";
+      if (tab.lastAccessed) {
+        lastAccessed = dayjs(tab.lastAccessed).fromNow(); // LLM-friendly time ago
+      }
+      return {
+        type: "text" as const,
+        text: `tab id=${tab.id}, tab url=${tab.url}, tab title=${tab.title}, last accessed=${lastAccessed}`,
+      };
+    });
+
     return {
-      content: openTabs.map((tab) => {
-        let lastAccessed = "unknown";
-        if (tab.lastAccessed) {
-          lastAccessed = dayjs(tab.lastAccessed).fromNow(); // LLM-friendly time ago
-        }
-        return {
-          type: "text",
-          text: `tab id=${tab.id}, tab url=${tab.url}, tab title=${tab.title}, last accessed=${lastAccessed}`,
-        };
-      }),
+      content: [paginationInfo, ...tabContent],
     };
   }
 );
@@ -207,6 +227,54 @@ mcpServer.tool(
         {
           type: "text",
           text: `Created tab group "${groupTitle}" with ${tabIds.length} tabs (group ID: ${groupId})`,
+        },
+      ],
+    };
+  }
+);
+
+mcpServer.tool(
+  "capture-tab-screenshot",
+  `
+    Capture a screenshot of the visible area of a browser tab, by tab ID.
+    The user must authorize each tab by clicking the extension's toolbar button while that tab is open.
+    If the tab is not authorized, this tool returns an error explaining what to ask the user to do; relay that
+    request to the user and retry afterwards. Authorization ends when the tab navigates or closes.
+    Capturing brings the tab to the foreground momentarily.
+  `,
+  {
+    tabId: z.number(),
+    format: z
+      .enum(["jpeg", "png"])
+      .default("jpeg")
+      .describe("Use png only when exact pixel fidelity matters, as it is much larger"),
+    quality: z
+      .number()
+      .int()
+      .min(10)
+      .max(100)
+      .default(70)
+      .describe("JPEG quality, ignored for png"),
+    scale: z
+      .number()
+      .min(0.1)
+      .max(2)
+      .default(1)
+      .describe("Image scale relative to CSS pixels, lower values produce smaller images"),
+  },
+  async ({ tabId, format, quality, scale }) => {
+    const screenshot = await browserApi.captureScreenshot(
+      tabId,
+      format,
+      quality,
+      scale
+    );
+    return {
+      content: [
+        {
+          type: "image",
+          data: screenshot.imageData,
+          mimeType: screenshot.mimeType,
         },
       ],
     };

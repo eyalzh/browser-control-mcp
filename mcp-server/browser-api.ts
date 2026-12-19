@@ -7,12 +7,16 @@ import type {
   TabContentExtensionMessage,
   ServerMessageRequest,
   ExtensionError,
+  ScreenshotExtensionMessage,
 } from "@browser-control-mcp/common";
 import { isPortInUse } from "./util";
 import * as crypto from "crypto";
 
 const WS_DEFAULT_PORT = 8089;
 const EXTENSION_RESPONSE_TIMEOUT_MS = 1000;
+// Capturing may foreground the tab, wait for it to paint, encode the image and transfer a
+// payload orders of magnitude larger than the other responses.
+const SCREENSHOT_RESPONSE_TIMEOUT_MS = 10000;
 
 interface ExtensionRequestResolver<T extends ExtensionMessage["resource"]> {
   resource: T;
@@ -22,7 +26,7 @@ interface ExtensionRequestResolver<T extends ExtensionMessage["resource"]> {
 
 export class BrowserAPI {
   private ws: WebSocket | null = null;
-  private wsServer: WebSocket.Server | null = null;
+  private wsServers: WebSocket.Server[] = [];
   private sharedSecret: string | null = null;
 
   // Map to persist the request to the extension. It maps the request correlationId
@@ -47,45 +51,54 @@ export class BrowserAPI {
       );
     }
 
-    // Unless running in a container, bind to localhost only
-    const host = process.env.CONTAINERIZED ? "0.0.0.0" : "localhost";
+    // Bind explicitly to both loopback addresses so Firefox connects regardless of how
+    // it resolves "localhost". On Linux, getaddrinfo("localhost") often returns ::1
+    // before 127.0.0.1; binding only to "localhost" then yields an IPv6-only listener
+    // and IPv4 connect attempts get refused. Listening on 127.0.0.1 *and* ::1 keeps
+    // the server loopback-only (unlike "::"/"0.0.0.0", which would expose external
+    // interfaces), while accepting both IPv4 and IPv6 clients.
+    const hosts = process.env.CONTAINERIZED ? ["0.0.0.0"] : ["127.0.0.1", "::1"];
 
-    this.wsServer = new WebSocket.Server({
-      host,
-      port,
-    });
+    for (const host of hosts) {
+      const wsServer = new WebSocket.Server({ host, port });
 
-    console.error(`Starting WebSocket server on ${host}:${port}`);
-    this.wsServer.on("connection", async (connection) => {
-      this.ws = connection;
+      console.error(`Starting WebSocket server on ${host}:${port}`);
+      wsServer.on("connection", async (connection) => {
+        this.ws = connection;
 
-      console.error("WebSocket connection established on port", port);
+        console.error("WebSocket connection established on port", port);
 
-      this.ws.on("message", (message) => {
-        const decoded = JSON.parse(message.toString());
-        if (isErrorMessage(decoded)) {
-          this.handleExtensionError(decoded);
-          return;
-        }
-        const signature = this.createSignature(JSON.stringify(decoded.payload));
-        if (signature !== decoded.signature) {
-          console.error("Invalid message signature");
-          return;
-        }
-        this.handleDecodedExtensionMessage(decoded.payload);
+        this.ws.on("message", (message) => {
+          const decoded = JSON.parse(message.toString());
+          if (isErrorMessage(decoded)) {
+            this.handleExtensionError(decoded);
+            return;
+          }
+          const signature = this.createSignature(JSON.stringify(decoded.payload));
+          if (signature !== decoded.signature) {
+            console.error("Invalid message signature");
+            return;
+          }
+          this.handleDecodedExtensionMessage(decoded.payload);
+        });
       });
-    });
-    this.wsServer.on("error", (error) => {
-      console.error("WebSocket server error:", error);
-    });
+      wsServer.on("error", (error) => {
+        console.error(`WebSocket server error on ${host}:${port}:`, error);
+      });
+
+      this.wsServers.push(wsServer);
+    }
   }
 
   close() {
-    this.wsServer?.close();
+    for (const wsServer of this.wsServers) {
+      wsServer.close();
+    }
+    this.wsServers = [];
   }
 
   getSelectedPort() {
-    return this.wsServer?.options.port;
+    return this.wsServers[0]?.options.port;
   }
 
   async openTab(url: string): Promise<number | undefined> {
@@ -175,6 +188,26 @@ export class BrowserAPI {
     return message.groupId;
   }
 
+  async captureScreenshot(
+    tabId: number,
+    format: "jpeg" | "png",
+    quality: number,
+    scale: number
+  ): Promise<ScreenshotExtensionMessage> {
+    const correlationId = this.sendMessageToExtension({
+      cmd: "capture-screenshot",
+      tabId,
+      format,
+      quality,
+      scale,
+    });
+    return await this.waitForResponse(
+      correlationId,
+      "screenshot",
+      SCREENSHOT_RESPONSE_TIMEOUT_MS
+    );
+  }
+
   private createSignature(payload: string): string {
     if (!this.sharedSecret) {
       throw new Error("Shared secret not initialized");
@@ -224,7 +257,8 @@ export class BrowserAPI {
 
   private async waitForResponse<T extends ExtensionMessage["resource"]>(
     correlationId: string,
-    resource: T
+    resource: T,
+    timeoutMs: number = EXTENSION_RESPONSE_TIMEOUT_MS
   ): Promise<Extract<ExtensionMessage, { resource: T }>> {
     return new Promise<Extract<ExtensionMessage, { resource: T }>>(
       (resolve, reject) => {
@@ -236,7 +270,7 @@ export class BrowserAPI {
         setTimeout(() => {
           this.extensionRequestMap.delete(correlationId);
           reject("Timed out waiting for response");
-        }, EXTENSION_RESPONSE_TIMEOUT_MS);
+        }, timeoutMs);
       }
     );
   }

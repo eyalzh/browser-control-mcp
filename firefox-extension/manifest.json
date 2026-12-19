@@ -1,13 +1,14 @@
 {
     "manifest_version": 2,
     "name": "Browser Control MCP",
-    "version": "1.5.0",
+    "version": "1.5.2",
     "description": "An extension that allows a local MCP server to perform actions on the browser.",
     "permissions": [
         "tabs",
         "tabGroups",
         "history",
-        "storage"
+        "storage",
+        "activeTab"
     ],
     "optional_permissions": [
         "*://*/*",
@@ -15,6 +16,10 @@
     ],
     "background": {
       "scripts": ["dist/background.js"]
+    },
+    "browser_action": {
+      "default_icon": "assets/screenshot.svg",
+      "default_title": "Browser Control MCP: allow a screenshot of this tab"
     },
     "options_ui": {
       "page": "options.html"
